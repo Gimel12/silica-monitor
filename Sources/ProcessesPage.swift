@@ -108,15 +108,22 @@ private enum ProcessColumn: String, CaseIterable, Identifiable {
     }
 }
 
+private struct ProcessOrder: Equatable {
+    let column: ProcessColumn
+    let ascending: Bool
+
+    func selecting(_ next: ProcessColumn) -> Self {
+        Self(column: next, ascending: column == next ? !ascending : next == .name)
+    }
+}
+
 private struct ProcessBrowser: View, Equatable {
     let snapshot: ProcessSnapshot?
     let paused: Bool
     @State private var scope: ProcessScope = .all
     @State private var search = ""
-    @State private var sort: ProcessColumn = .power
+    @State private var selectedOrder: ProcessOrder?
     @State private var powerBasis = PowerBasis.available
-    @State private var ascending = false
-    @State private var selectedSort = false
     @State private var showDefinitions = false
     @FocusState private var searchFocused: Bool
 
@@ -129,18 +136,16 @@ private struct ProcessBrowser: View, Equatable {
         return snapshot?.rows.filter { scope.includes($0) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) } ?? []
     }
 
-    private func choose(_ column: ProcessColumn, toggle: Bool) {
-        if toggle && sort == column && selectedSort {
-            ascending.toggle()
-        } else {
-            ascending = column == .name
-        }
-        sort = column
-        selectedSort = true
+    private var order: ProcessOrder {
+        if let selectedOrder { return selectedOrder }
+        let hasPower = snapshot?.rows.contains { powerBasis.watts($0) != nil } ?? false
+        return ProcessOrder(column: hasPower ? .power : .cpu, ascending: false)
     }
 
-    private func sorted(_ rows: [ProcessReading], by column: ProcessColumn) -> [ProcessReading] {
-        rows.sorted { left, right in
+    private func sorted(_ rows: [ProcessReading], by order: ProcessOrder) -> [ProcessReading] {
+        let column = order.column
+        let ascending = order.ascending
+        return rows.sorted { left, right in
             if column != .name {
                 let lhs = column.value(left, basis: powerBasis), rhs = column.value(right, basis: powerBasis)
                 if let lhs, let rhs, lhs != rhs { return ascending ? lhs < rhs : lhs > rhs }
@@ -155,12 +160,13 @@ private struct ProcessBrowser: View, Equatable {
 
     var body: some View {
         let filtered = matching
-        let column = !selectedSort && !(snapshot?.rows.contains(where: { powerBasis.watts($0) != nil }) ?? false) ? ProcessColumn.cpu : sort
-        let rows = sorted(filtered, by: column)
+        let currentOrder = order
+        let column = currentOrder.column
+        let rows = sorted(filtered, by: currentOrder)
         VStack(alignment: .leading, spacing: 13) {
             HStack(spacing: 10) {
                 ForEach(ProcessColumn.leaders) { metric in
-                    leaderCard(metric, row: highest(metric, in: filtered), active: column == metric && !ascending)
+                    leaderCard(metric, row: highest(metric, in: filtered), active: column == metric && !currentOrder.ascending)
                 }
             }
             Surface(tint: Ink.aqua, padding: 0) {
@@ -169,35 +175,9 @@ private struct ProcessBrowser: View, Equatable {
                     GeometryReader { geometry in
                         let widths = ProcessWidths(total: geometry.size.width)
                         VStack(spacing: 0) {
-                            HStack(spacing: 8) {
-                                ForEach(ProcessColumn.allCases) { metric in
-                                    Button {
-                                        if metric == column && !selectedSort {
-                                            sort = column
-                                            selectedSort = true
-                                            ascending.toggle()
-                                        } else { choose(metric, toggle: true) }
-                                    } label: {
-                                        HStack(spacing: 3) {
-                                            Text(metric.rawValue).lineLimit(1)
-                                            if column == metric {
-                                                Image(systemName: ascending ? "chevron.up" : "chevron.down")
-                                                    .font(.system(size: 8, weight: .bold))
-                                            }
-                                        }
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(column == metric ? metric.tint : Ink.muted)
-                                        .frame(width: widths.width(metric), height: 32, alignment: metric == .name ? .leading : .trailing)
-                                        .contentShape(Rectangle())
-                                    }.buttonStyle(.plain)
-                                        .accessibilityLabel("Sort by \(metric.rawValue)")
-                                        .accessibilityValue(column == metric ? (ascending ? "Ascending" : "Descending") : "")
-                                        .help(metric.definition)
-                                }
+                            ProcessSortHeader(widths: widths, order: currentOrder) { tapped in
+                                selectedOrder = currentOrder.selecting(tapped)
                             }
-                            .padding(.horizontal, ProcessWidths.inset)
-                            .frame(maxWidth: .infinity)
-                            .background(.white.opacity(0.035))
                             if rows.isEmpty {
                                 emptyState
                             } else {
@@ -210,8 +190,7 @@ private struct ProcessBrowser: View, Equatable {
                                             }
                                         }
                                     }
-                                    .onChange(of: sort) { _, _ in if let first = rows.first { reader.scrollTo(first.id, anchor: .top) } }
-                                    .onChange(of: ascending) { _, _ in if let first = rows.first { reader.scrollTo(first.id, anchor: .top) } }
+                                    .onChange(of: currentOrder) { _, _ in if let first = rows.first { reader.scrollTo(first.id, anchor: .top) } }
                                     .onChange(of: powerBasis) { _, _ in if let first = rows.first { reader.scrollTo(first.id, anchor: .top) } }
                                     .onChange(of: scope) { _, _ in if let first = rows.first { reader.scrollTo(first.id, anchor: .top) } }
                                     .onChange(of: search) { _, _ in if let first = rows.first { reader.scrollTo(first.id, anchor: .top) } }
@@ -242,7 +221,7 @@ private struct ProcessBrowser: View, Equatable {
 
     private func leaderCard(_ metric: ProcessColumn, row: ProcessReading?, active: Bool) -> some View {
         let title = row.map { (metric.value($0, basis: powerBasis) ?? 0) > 0 ? $0.name : "Idle" } ?? (snapshot == nil ? "Awaiting counters" : "No reading")
-        return Button { choose(metric, toggle: false) } label: {
+        return Button { selectedOrder = ProcessOrder(column: metric, ascending: false) } label: {
             Surface(tint: metric.tint, padding: 12) {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 5) {
@@ -299,7 +278,7 @@ private struct ProcessBrowser: View, Equatable {
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
             .accessibilityLabel("Power basis, \(powerBasis.rawValue)")
             .help("Choose attributed compute power when available, or compare only CPU power.")
-            .onChange(of: powerBasis) { _, _ in choose(.power, toggle: false) }
+            .onChange(of: powerBasis) { _, _ in selectedOrder = ProcessOrder(column: .power, ascending: false) }
             HStack(spacing: 2) {
                 ForEach(ProcessScope.allCases, id: \.self) { item in
                     Button { scope = item } label: {
@@ -373,6 +352,39 @@ private struct ProcessWidths {
         case .name: return max(70, available - 5 * numeric)
         default: return numeric
         }
+    }
+}
+
+private struct ProcessSortHeader: View {
+    let widths: ProcessWidths
+    let order: ProcessOrder
+    let onSelect: (ProcessColumn) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(ProcessColumn.allCases) { column in
+                let selected = order.column == column
+                Button { onSelect(column) } label: {
+                    HStack(spacing: 3) {
+                        Text(column.rawValue).lineLimit(1)
+                        if selected {
+                            Image(systemName: order.ascending ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 8, weight: .bold))
+                        }
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(selected ? column.tint : Ink.muted)
+                    .frame(width: widths.width(column), height: 32, alignment: column == .name ? .leading : .trailing)
+                    .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityLabel("Sort by \(column.rawValue)")
+                    .accessibilityValue(selected ? (order.ascending ? "Ascending" : "Descending") : "")
+                    .help(column.definition)
+            }
+        }
+        .padding(.horizontal, ProcessWidths.inset)
+        .frame(maxWidth: .infinity)
+        .background(.white.opacity(0.035))
     }
 }
 
